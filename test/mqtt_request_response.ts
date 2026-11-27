@@ -105,7 +105,7 @@ export class TestingContext {
         }
     }
 
-    async publishProtocolClient(topic: string, payload: ArrayBuffer) {
+    async publishProtocolClient(topic: string, payload: ArrayBuffer | ArrayBufferView) {
         // eventual consistency if this is an op
         await new Promise(resolve => setTimeout(resolve, 500));
 
