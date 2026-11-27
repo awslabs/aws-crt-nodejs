@@ -1,7 +1,7 @@
 {
     "name": "aws-crt-nodejs",
     "variables": {
-        "node_version": "14"
+        "node_version": "22"
     },
     "+imports": [
         "node-{node_version}",

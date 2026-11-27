@@ -1,7 +1,7 @@
 version: 0.2
 env:
   variables:
-    NODE_VERSION: "14"
+    NODE_VERSION: "22"
 phases:
   install:
     runtime-versions:
