@@ -293,3 +293,12 @@ jobs:
     - name: Check for edits to package-lock.json
       run: |
         test `jq -r '.lockfileVersion' package-lock.json` = 1
+
+  # check that every Node.js version matches builder.json node_version
+  check-node-version:
+    runs-on: ubuntu-24.04 # latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check Node.js version is in sync
+      run: |
+        node scripts/bump_node_version.js --check

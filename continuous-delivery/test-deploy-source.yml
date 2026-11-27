@@ -1,8 +1,11 @@
 version: 0.2
+env:
+  variables:
+    NODE_VERSION: "14"
 phases:
   install:
     runtime-versions:
-      nodejs: 18
+      nodejs: "$NODE_VERSION"
   pre_build:
     commands:
       - apt-get update -y && apt-get install -y cmake libz-dev libssl-dev

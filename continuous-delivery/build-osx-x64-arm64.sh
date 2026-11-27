@@ -2,6 +2,9 @@
 
 set -ex
 
+# Use the Node.js version from builder.json.
+source ./continuous-delivery/setup-node.sh
+
 # build x64 (assumes we're running on Intel)
 npm install --unsafe-perm
 

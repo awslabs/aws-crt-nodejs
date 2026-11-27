@@ -1,7 +1,10 @@
 {
     "name": "aws-crt-nodejs",
+    "variables": {
+        "node_version": "14"
+    },
     "+imports": [
-        "node-14",
+        "node-{node_version}",
         "JDK8"
     ],
     "+packages": [

@@ -1,8 +1,11 @@
 version: 0.2
+env:
+  variables:
+    NODE_VERSION: "14"
 phases:
   install:
     runtime-versions:
-      nodejs: 14
+      nodejs: "$NODE_VERSION"
   build:
     commands:
       - cd aws-crt-nodejs
