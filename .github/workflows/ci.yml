@@ -11,7 +11,7 @@ env:
   BUILDER_SOURCE: releases
   BUILDER_HOST: https://d19elf31gohf1l.cloudfront.net
   PACKAGE_NAME: aws-crt-nodejs
-  LINUX_BASE_IMAGE: ubuntu-18-x64
+  LINUX_BASE_IMAGE: ubuntu-20-x64
   RUN: ${{ github.run_id }}-${{ github.run_number }}
   CRT_CI_ROLE: ${{ secrets.CRT_CI_ROLE_ARN }}
   AWS_DEFAULT_REGION: us-east-1
@@ -26,10 +26,9 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - al2012-x64
-          - al2-x64
-          - manylinux2014-aarch64
-          - manylinux2014-x64
+          - al-latest-x64
+          - manylinux-latest-aarch64
+          - manylinux-latest-x64
           - fedora-latest-x64
           - opensuse-latest-x64
           - rhel-latest-x64
@@ -52,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - alpine-latest-x64
+          - alpine-3.22-x64
     steps:
     - uses: aws-actions/configure-aws-credentials@v4
       with:
@@ -81,7 +80,7 @@ jobs:
     - name: Build ${{ env.PACKAGE_NAME }}
       run: |
         aws s3 cp s3://aws-crt-test-stuff/ci/${{ env.BUILDER_VERSION }}/linux-container-ci.sh ./linux-container-ci.sh && chmod a+x ./linux-container-ci.sh
-        ./linux-container-ci.sh ${{ env.BUILDER_VERSION }} aws-crt-alpine-3.16-arm64 build -p ${{ env.PACKAGE_NAME }}
+        ./linux-container-ci.sh ${{ env.BUILDER_VERSION }} aws-crt-alpine-3.22-arm64 build -p ${{ env.PACKAGE_NAME }}
 
   linux-compiler-compat:
     runs-on: ubuntu-24.04 # latest
@@ -89,16 +88,11 @@ jobs:
       fail-fast: false
       matrix:
         compiler: [
-          clang-6,
-          clang-8,
           clang-9,
           clang-10,
           clang-11,
           clang-15,
           clang-latest,
-          gcc-4.8,
-          gcc-5,
-          gcc-6,
           gcc-7,
           gcc-8,
           gcc-11
@@ -293,3 +287,12 @@ jobs:
     - name: Check for edits to package-lock.json
       run: |
         test `jq -r '.lockfileVersion' package-lock.json` = 1
+
+  # check that every Node.js version matches builder.json node_version
+  check-node-version:
+    runs-on: ubuntu-24.04 # latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check Node.js version is in sync
+      run: |
+        node scripts/bump_node_version.js --check
