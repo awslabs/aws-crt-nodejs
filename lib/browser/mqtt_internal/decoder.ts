@@ -49,12 +49,13 @@ export function decodeLengthPrefixedString(payload: DataView, offset: number) : 
 }
 
 export function decodeBytes(payload: DataView, offset: number, length: number) : [ArrayBufferView, number] {
-    return [Buffer.from(payload.buffer, offset, length), offset + length];
+    return [Buffer.from(new Uint8Array(payload.buffer, offset, length)), offset + length];
 }
 
 export function decodeLengthPrefixedBytes(payload: DataView, offset: number) : [ArrayBufferView, number] {
     let [bytesLength, index] = decodeU16(payload, offset);
-    return [Buffer.from(payload.buffer, index, bytesLength), index + bytesLength];
+    return [Buffer.from(new Uint8Array(payload.buffer, index, bytesLength)), index + bytesLength];
+
 }
 
 export function decodeUserProperty(payload: DataView, offset: number, userProperties: Array<mqtt5_packet.UserProperty>) : number {

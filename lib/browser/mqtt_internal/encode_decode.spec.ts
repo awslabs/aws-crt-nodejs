@@ -9,6 +9,7 @@ import * as encoder from "./encoder";
 import * as model from "./model";
 import * as test_mqtt_internal_client from "@test/mqtt_internal_client";
 import * as mqtt5_packet from "../../common/mqtt5_packet";
+import {QoS} from "../../common/mqtt5_packet";
 import * as mqtt_shared from "../../common/mqtt_shared";
 
 function appendView(dest: DataView, source: DataView) : DataView {
@@ -811,4 +812,88 @@ test('Connack - Maximal Falsy 5', () => {
     };
 
     doFragmentedRoundTripEncodeDecodeTest(connack, mqtt_shared.ProtocolMode.Mqtt5, 20);
+});
+
+const MULTI_PACKET_BUFFER_SIZE : number = 1024 * 1024;
+
+function doMultiPacketRoundTripEncodeDecodeTest(packets: Array<mqtt5_packet.IPacket>, mode: mqtt_shared.ProtocolMode) {
+    let encoder_set = encoder.buildClientEncodingFunctionSet(mode);
+    test_mqtt_internal_client.applyDebugEncodersToEncodingFunctionSet(encoder_set, mode);
+
+    let packet_encoder = new encoder.Encoder(encoder_set);
+
+    let decoder_set = decoder.buildClientDecodingFunctionSet(mode);
+    test_mqtt_internal_client.applyDebugDecodersToDecodingFunctionSet(decoder_set, mode);
+
+    let packet_decoder = new decoder.Decoder(decoder_set);
+
+    let stream_destination = new ArrayBuffer(MULTI_PACKET_BUFFER_SIZE);
+    let stream_view = new DataView(stream_destination);
+
+    let encode_buffer = new ArrayBuffer(MULTI_PACKET_BUFFER_SIZE);
+    let encode_view = new DataView(encode_buffer);
+
+    for (let i = 0; i < packets.length; i++) {
+        let binary_packet = test_mqtt_internal_client.convertDebugPacketToBinary(packets[i]);
+        packet_encoder.initForPacket(binary_packet);
+
+        let encode_result = packet_encoder.service(encode_view);
+        expect(encode_result.type).toEqual(encoder.ServiceResultType.Complete);
+
+        encode_view = encode_result.nextView;
+        if (encode_result.encodedView) {
+            stream_view = appendView(stream_view, encode_result.encodedView);
+        }
+    }
+
+    let encoded_block = new DataView(stream_destination, 0, stream_view.byteOffset);
+
+    let decode_view = new DataView(encoded_block.buffer, 0, encoded_block.byteLength );
+    let decoded_packets = packet_decoder.decode(decode_view);
+
+    expect(decoded_packets.length).toBe(packets.length);
+    for (let i = 0; i < packets.length; i++) {
+        expect(test_mqtt_internal_client.arePacketsEqual(packets[i], decoded_packets[i])).toBe(true);
+    }
+}
+
+function build_multi_publish_packet_array() : Array<mqtt5_packet.IPacket> {
+    let publish1 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        packetId: 47,
+        qos: QoS.AtLeastOnce,
+        topicName: "hello/world",
+        payload: "First packet payload",
+        duplicate: false,
+        retain: false,
+    };
+
+    let publish2 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        qos: QoS.AtMostOnce,
+        topicName: "hello/world",
+        payload: "Not the first packet",
+        duplicate: false,
+        retain: true,
+    };
+
+    let publish3 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        packetId: 2,
+        qos: QoS.AtLeastOnce,
+        topicName: "hello/earth",
+        payload: "This is the last one",
+        duplicate: false,
+        retain: false,
+    };
+
+    return [publish1, publish2, publish3];
+}
+
+test('Multiple publishes in single decode frame - payload integrity 311', () => {
+    doMultiPacketRoundTripEncodeDecodeTest(build_multi_publish_packet_array(), mqtt_shared.ProtocolMode.Mqtt311);
+});
+
+test('Multiple publishes in single decode frame - payload integrity 5', () => {
+    doMultiPacketRoundTripEncodeDecodeTest(build_multi_publish_packet_array(), mqtt_shared.ProtocolMode.Mqtt5);
 });
