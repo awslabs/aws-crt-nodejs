@@ -9,7 +9,6 @@ import * as encoder from "./encoder";
 import * as model from "./model";
 import * as test_mqtt_internal_client from "@test/mqtt_internal_client";
 import * as mqtt5_packet from "../../common/mqtt5_packet";
-import {QoS} from "../../common/mqtt5_packet";
 import * as mqtt_shared from "../../common/mqtt_shared";
 
 function appendView(dest: DataView, source: DataView) : DataView {
@@ -861,7 +860,7 @@ function build_multi_publish_packet_array() : Array<mqtt5_packet.IPacket> {
     let publish1 : model.PublishPacketInternal = {
         type: mqtt5_packet.PacketType.Publish,
         packetId: 47,
-        qos: QoS.AtLeastOnce,
+        qos: mqtt5_packet.QoS.AtLeastOnce,
         topicName: "hello/world",
         payload: "First packet payload",
         duplicate: false,
@@ -870,7 +869,7 @@ function build_multi_publish_packet_array() : Array<mqtt5_packet.IPacket> {
 
     let publish2 : model.PublishPacketInternal = {
         type: mqtt5_packet.PacketType.Publish,
-        qos: QoS.AtMostOnce,
+        qos: mqtt5_packet.QoS.AtMostOnce,
         topicName: "hello/world",
         payload: "Not the first packet",
         duplicate: false,
@@ -880,7 +879,7 @@ function build_multi_publish_packet_array() : Array<mqtt5_packet.IPacket> {
     let publish3 : model.PublishPacketInternal = {
         type: mqtt5_packet.PacketType.Publish,
         packetId: 2,
-        qos: QoS.AtLeastOnce,
+        qos: mqtt5_packet.QoS.AtLeastOnce,
         topicName: "hello/earth",
         payload: "This is the last one",
         duplicate: false,
