@@ -45,16 +45,25 @@ export function decodeVli(payload: DataView, offset: number) : [number, number] 
 
 export function decodeLengthPrefixedString(payload: DataView, offset: number) : [string, number] {
     let [stringLength, index] = decodeU16(payload, offset);
+    if (index + stringLength > payload.byteLength) {
+        throw new CrtError("Packet field string length overflow");
+    }
+
     return [toUtf8(new Uint8Array(payload.buffer, index, stringLength)), index + stringLength];
 }
 
 export function decodeBytes(payload: DataView, offset: number, length: number) : [ArrayBufferView, number] {
-    return [Buffer.from(payload.buffer, offset, length), offset + length];
+    return [Buffer.from(new Uint8Array(payload.buffer, offset, length)), offset + length];
 }
 
 export function decodeLengthPrefixedBytes(payload: DataView, offset: number) : [ArrayBufferView, number] {
     let [bytesLength, index] = decodeU16(payload, offset);
-    return [Buffer.from(payload.buffer, index, bytesLength), index + bytesLength];
+    if (index + bytesLength > payload.byteLength) {
+        throw new CrtError("Packet field string length overflow");
+    }
+
+    return [Buffer.from(new Uint8Array(payload.buffer, index, bytesLength)), index + bytesLength];
+
 }
 
 export function decodeUserProperty(payload: DataView, offset: number, userProperties: Array<mqtt5_packet.UserProperty>) : number {
