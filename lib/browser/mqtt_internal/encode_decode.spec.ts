@@ -896,3 +896,43 @@ test('Multiple publishes in single decode frame - payload integrity 311', () => 
 test('Multiple publishes in single decode frame - payload integrity 5', () => {
     doMultiPacketRoundTripEncodeDecodeTest(build_multi_publish_packet_array(), mqtt_shared.ProtocolMode.Mqtt5);
 });
+
+function build_multi_publish_packet_array_with_correlation_data() : Array<mqtt5_packet.IPacket> {
+    let publish1 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        packetId: 47,
+        qos: mqtt5_packet.QoS.AtLeastOnce,
+        topicName: "hello/world",
+        payload: "First packet payload",
+        duplicate: false,
+        retain: false,
+        correlationData: new Uint8Array([65, 65, 65, 65, 65, 65, 65, 65]).buffer,
+    };
+
+    let publish2 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        qos: mqtt5_packet.QoS.AtMostOnce,
+        topicName: "hello/world",
+        payload: "Not the first packet",
+        duplicate: false,
+        retain: true,
+        correlationData: new Uint8Array([72, 101, 108, 108, 111]).buffer,
+    };
+
+    let publish3 : model.PublishPacketInternal = {
+        type: mqtt5_packet.PacketType.Publish,
+        packetId: 2,
+        qos: mqtt5_packet.QoS.AtLeastOnce,
+        topicName: "hello/earth",
+        payload: "This is the last one",
+        duplicate: false,
+        retain: false,
+        correlationData: new Uint8Array([68, 111, 104]).buffer,
+    };
+
+    return [publish1, publish2, publish3];
+}
+
+test('Multiple publishes in single decode frame - correlation data integrity 5', () => {
+    doMultiPacketRoundTripEncodeDecodeTest(build_multi_publish_packet_array_with_correlation_data(), mqtt_shared.ProtocolMode.Mqtt5);
+});
