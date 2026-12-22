@@ -1,0 +1,31 @@
+name: CodeBuild trigger test
+
+# Harmless target for continuous-delivery/trigger-github-release.sh. It only prints its inputs.
+# Run it with WORKFLOW=codebuild-trigger-test.yml to prove CodeBuild can start a GitHub Actions run.
+# workflow_dispatch only works for a workflow file that exists on the default branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag passed by CodeBuild'
+        required: true
+        type: string
+      dry_run:
+        description: 'Passed by CodeBuild'
+        required: false
+        type: string
+        default: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  echo:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          echo "Triggered from CodeBuild: tag=$TAG dry_run=$DRY_RUN ref=$GITHUB_REF actor=$GITHUB_ACTOR"
