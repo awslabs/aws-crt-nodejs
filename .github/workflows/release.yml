@@ -1,21 +1,25 @@
 name: Release
 
+# The release version is the `tag` input of this workflow (vMAJOR.MINOR.PATCH). The tag does not need to
+# exist yet: the source is uploaded first, the tag is added to the uploaded copy only (so the pipeline's
+# `git describe --tags` returns it), and the real git tag and GitHub release are created at the end,
+# on the commit this run was started from.
+#
 # CodeBuild still builds the per-platform binaries and combines them into aws-crt-<version>.tgz
 # (continuous-delivery/pack.yml) and leaves it in S3. Only the publish step moved here, because
 # CodeBuild is no longer a trusted publisher for npm.
 #
-#   upload-source (tarball of the tag, with .git, to the versioned source bucket)
+#   upload-source (zip of the source, with .git and the tag, to the versioned source bucket)
 #     -> CodePipelines starts when the object version changes (replaces the Jenkins poller job)
 #     -> fetch-package (wait for CodeBuild output in S3, validate) -> npm-publish -> verify
+#     -> github-release (creates the tag and the release)
 #
 # npm trusted publishing (OIDC) is registered for THIS workflow file (release.yml) on npmjs.com,
 # so no npm token is used. See https://docs.npmjs.com/trusted-publishers
 #
-# Triggers:
-#   - push of a tag vMAJOR.MINOR.PATCH (the same tag the CodeBuild pipeline already starts from)
-#   - manual run (dry_run defaults to true: uploads to and reads from the TEST pipeline paths below,
-#     then runs `npm publish --dry-run`. A real release needs dry_run unticked.)
-#
+# Trigger: manual run only. Run it from the branch you want to release (normally main).
+#   dry_run defaults to true: it uploads to and reads from the TEST pipeline paths below, then runs
+#   `npm publish --dry-run`, and creates no tag or release. A real release needs dry_run unticked.
 # Dry-run paths: source s3://aws-crt-pipeline-test/aws-crt-nodejs.zip, package s3://aws-crt-nodejs-release/release/latest/test
 #
 # AWS access: the CI role in the secret CRT_CI_ROLE_ARN (same as ci.yml). It needs s3:PutObject on the source
@@ -26,13 +30,10 @@ name: Release
 #   PACK_S3_URI        (optional) where the pack stage leaves aws-crt-<version>.tgz, defaults to s3://aws-crt-nodejs-release/release/latest
 
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to publish, for example v1.2.3'
+        description: 'Release tag to create, for example v1.2.3. It must not exist yet (real runs).'
         required: true
         type: string
       dry_run:
@@ -50,7 +51,7 @@ permissions:
   contents: read
 
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag }}
   AWS_REGION: us-east-1
   CRT_CI_ROLE: ${{ secrets.CRT_CI_ROLE_ARN }}
   PACKAGE_NAME: aws-crt
@@ -60,22 +61,39 @@ jobs:
   # the bucket. The archive keeps .git because the build stages run `git describe --tags`, and has
   # the top-level directory aws-crt-nodejs/ that the buildspecs `cd` into.
   upload-source:
-    if: ${{ github.event_name == 'push' || inputs.upload_source }}
+    if: ${{ inputs.upload_source }}
     runs-on: ubuntu-24.04
     permissions:
       id-token: write # AWS OIDC
       contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - name: Check the tag input
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1
+          fi
+          # A real release must not reuse a tag or release that already exists. A dry run may.
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              echo "Tag $TAG already exists in $GH_REPO. Use a new version."; exit 1
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           path: aws-crt-nodejs
           submodules: recursive
           fetch-tags: true
-      - name: Check the checkout is the tag
+      # The tag lives only in the uploaded copy, so `git describe --tags` in the pipeline returns it.
+      # It is not pushed. The real tag is created by the github-release job at the end.
+      - name: Tag the uploaded copy
         working-directory: aws-crt-nodejs
         run: |
-          test "$(git describe --tags --exact-match)" = "$TAG" || { echo "HEAD is not tag $TAG"; exit 1; }
+          git tag -f "$TAG"
+          test "$(git describe --tags --exact-match)" = "$TAG"
+          echo "Packaging $GITHUB_SHA as $TAG"
       - name: Create the source archive
         run: zip -qr aws-crt-nodejs.zip aws-crt-nodejs
       - uses: aws-actions/configure-aws-credentials@v4
@@ -216,14 +234,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           fetch-depth: 0 # all tags, to find the previous release
       - uses: actions/download-artifact@v4
         with:
           name: package
       # Same release shape as awslabs/aws-crt-builder's auto-release action (cut-release.sh): the title is
       # the bare version, and the notes are generated from the previous stable vMAJOR.MINOR.PATCH tag.
-      - name: Create the GitHub release
+      # The tag does not exist yet: `gh release create --target` creates it on the commit this run started from.
+      - name: Create the tag and the GitHub release
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists, nothing to do."
@@ -231,12 +249,12 @@ jobs:
           fi
           # Nearest earlier tag of the form vMAJOR.MINOR.PATCH; beta/rc tags are skipped.
           PREVIOUS_TAG=""
-          for t in $(git tag --sort=-creatordate --merged "$TAG"); do
+          for t in $(git tag --sort=-creatordate --merged "$GITHUB_SHA"); do
             if [ "$t" != "$TAG" ] && [[ "$t" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
               PREVIOUS_TAG="$t"; break
             fi
           done
           [ -n "$PREVIOUS_TAG" ] || { echo "No previous vMAJOR.MINOR.PATCH tag found."; exit 1; }
-          echo "Release notes range: $PREVIOUS_TAG -> $TAG"
+          echo "Release $TAG on $GITHUB_SHA, notes range: $PREVIOUS_TAG -> $TAG"
           gh release create "$TAG" "aws-crt-$VERSION.tgz" \
-            --verify-tag --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"
+            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"
