@@ -2,7 +2,10 @@
 set -ex
 
 # note: test-version-exists.sh checked that we were ready for release in an earlier pipeline stage
-CURRENT_TAG=$(git describe --tags | cut -f2 -dv)
+# <release version>-<commit sha>, set in package.json by the release workflow (see update-version.sh). Every
+# output below is named with it, for example aws-crt-1.33.7-0123456789ab-source.tgz. The release workflow copies
+# them to the release version names.
+CURRENT_TAG=$(node -p "require('./package.json').version")
 
 # go to previous directory
 cd ..
