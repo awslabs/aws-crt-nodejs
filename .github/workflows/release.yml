@@ -1,0 +1,333 @@
+name: Release
+
+# Release version: by default the next patch (or minor) after the highest vMAJOR.MINOR.PATCH git tag. 
+# The `tag` input overrides it. The tag does not need to exist yet: the source is
+# uploaded first with package.json's version set to <version>-<12-char sha> (continuous-delivery/update-version.sh),
+# the pipeline builds and names its outputs aws-crt-<version>-<sha>*, and this workflow sets the release version in the package before
+# publishing. The git tag and GitHub release are created at the end, on the commit this run started from.
+#
+# CodeBuild still builds the per-platform binaries and combines them into aws-crt-<version>.tgz
+# (continuous-delivery/pack.yml) and leaves it in S3. Only the publish step moved here, because
+# CodeBuild is no longer a trusted publisher for npm.
+#
+#   prepare (compute and validate the tag)
+#     -> upload-source (zip of the source, with .git and the tag, to the versioned source bucket)
+#     -> CodePipelines starts when the object version changes (replaces the Jenkins poller job)
+#     -> fetch-package (wait for aws-crt-<version>-<sha>.tgz in S3, validate, set the version to <version>,
+#        copy the -source/-binary/-all files in S3 to the <version> names that scripts/build.js downloads)
+#     -> npm-publish -> verify -> github-release (creates the tag and the release)
+#
+# Which package the run accepts: only aws-crt-<version>-<sha of this run>.tgz, so a leftover package or another
+# commit's package is never published. Runs are serialized (concurrency below).
+#
+# Platforms the package must contain: continuous-delivery/release-platforms.txt (one place to change).
+#
+# npm trusted publishing (OIDC) is registered for THIS workflow file (release.yml) on npmjs.com,
+# so no npm token is used. See https://docs.npmjs.com/trusted-publishers
+#
+# Trigger: manual run only. Run it from the branch you want to release (normally main).
+#   dry_run defaults to false, so a run is a real release. Tick it to upload to and read from the TEST
+#   pipeline paths below, run `npm publish --dry-run`, and create no tag or release.
+# Dry-run paths: source s3://aws-crt-pipeline-test/aws-crt-nodejs.zip, package s3://aws-crt-nodejs-release/release/latest/test
+#
+# AWS access: the CI role in the secret CRT_CI_ROLE_ARN (same as ci.yml). It needs s3:PutObject on the source
+# object, and s3:GetObject and s3:PutObject on the package prefix (for the copies to the release version names).
+#
+# Repository variables:
+#   SOURCE_S3_URI      Object the pipelines watch, (optional) defaults to s3://aws-crt-nodejs-pipeline/source/latestTag, as the Jenkins job used
+#   PACK_S3_URI        (optional) where the pack stage leaves aws-crt-<version>.tgz, defaults to s3://aws-crt-nodejs-release/release/latest
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: 'Version bump when no tag is given: patch (1.2.3 -> 1.2.4) or minor (1.2.3 -> 1.3.0)'
+        required: false
+        type: choice
+        options:
+          - patch
+          - minor
+        default: patch
+      tag:
+        description: 'Optional. Set the release tag by hand, for example v1.2.3 (overrides release_type). Leave empty to compute it.'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Dry run: use the test pipeline paths and run npm publish --dry-run'
+        required: false
+        type: boolean
+        default: false
+      upload_source:
+        description: 'Upload the source tarball first (starts the CodePipelines). Untick to reuse a package already in S3 that was built from this commit.'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One release at a time (dry runs share the test paths and have their own queue). A second run waits for the
+# first, so two runs cannot overwrite each other's source object or package in S3.
+concurrency:
+  group: release-${{ inputs.dry_run && 'dry-run' || 'real' }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  CRT_CI_ROLE: ${{ secrets.CRT_CI_ROLE_ARN }}
+  PACKAGE_NAME: aws-crt
+
+jobs:
+  # Works out the release tag and checks it. This is the only tag and version check: the pipeline's
+  # test-version-exists.sh only checks that the source came from this workflow. Runs on every run,
+  # including `upload_source` unticked.
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      prev_tag: ${{ steps.tag.outputs.prev_tag }}
+      version: ${{ steps.tag.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      INPUT_TAG: ${{ inputs.tag }}
+      RELEASE_TYPE: ${{ inputs.release_type }}
+    steps:
+      - id: tag
+        run: |
+          RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          # Highest vMAJOR.MINOR.PATCH tag; beta/rc tags are skipped.
+          TAGS=$(git ls-remote --tags --refs "https://github.com/$GH_REPO" | sed 's|.*refs/tags/||' | grep -E "$RE" | sort -V || true)
+          [ -n "$TAGS" ] || { echo "No previous vMAJOR.MINOR.PATCH tag found."; exit 1; }
+          PREV_TAG=$(echo "$TAGS" | tail -n 1)
+
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            [[ "$TAG" =~ $RE ]] || { echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+          else
+            IFS=. read -r MAJOR MINOR PATCH <<< "${PREV_TAG#v}"
+            case "$RELEASE_TYPE" in
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              *) PATCH=$((PATCH + 1)) ;;
+            esac
+            TAG="v$MAJOR.$MINOR.$PATCH"
+          fi
+          VERSION="${TAG#v}"
+          echo "Previous tag: $PREV_TAG -> release tag: $TAG"
+
+          # Problems are errors on a real run and warnings on a dry run, so a released version can be rehearsed.
+          problems=()
+          if echo "$TAGS" | grep -qx "$TAG"; then problems+=("Tag $TAG already exists in $GH_REPO."); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then problems+=("A GitHub release for $TAG already exists."); fi
+          if npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; then
+            problems+=("$PACKAGE_NAME@$VERSION is already on npm.")
+          fi
+          if [ "$(printf '%s\n%s\n' "$PREV_TAG" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            problems+=("$TAG is lower than the highest existing tag $PREV_TAG.")
+          fi
+          # Same rule as the old pipeline's test-version-exists.sh: not lower than the latest version on npm.
+          NPM_LATEST=$(npm view "$PACKAGE_NAME" version --prefer-online 2>/dev/null || true)
+          if [ -n "$NPM_LATEST" ] && [ "$(printf '%s\n%s\n' "$NPM_LATEST" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            problems+=("$VERSION is lower than the latest version on npm, $NPM_LATEST.")
+          fi
+
+          for m in "${problems[@]}"; do
+            if [ "$DRY_RUN" = "true" ]; then echo "::warning::$m"; else echo "::error::$m"; fi
+          done
+          if [ "$DRY_RUN" != "true" ] && [ ${#problems[@]} -gt 0 ]; then exit 1; fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release **$TAG** (previous: $PREV_TAG), commit \`$GITHUB_SHA\`, dry run: $DRY_RUN" >> "$GITHUB_STEP_SUMMARY"
+
+  # The pipelines do not pull from GitHub: they start when a new version of the source object lands in
+  # the bucket. The archive keeps .git because the Linux build passes the commit to the builder, and has
+  # the top-level directory aws-crt-nodejs/ that the buildspecs `cd` into.
+  upload-source:
+    needs: prepare
+    if: ${{ inputs.upload_source }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # AWS OIDC
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aws-crt-nodejs
+          submodules: recursive
+          fetch-tags: true
+      # Every pipeline stage reads the version from package.json and names its outputs with it. No git tag is
+      # made here: the real tag is created by github-release at the end.
+      - name: Set the build version in the uploaded copy
+        working-directory: aws-crt-nodejs
+        run: bash continuous-delivery/update-version.sh "$VERSION-${GITHUB_SHA::12}"
+      - name: Create the source archive
+        run: zip -qr aws-crt-nodejs.zip aws-crt-nodejs
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CRT_CI_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Upload to the source bucket
+        env:
+          # A dry run uses the test pipeline: its own source object and its own package location.
+          SOURCE_S3_URI: ${{ inputs.dry_run && 's3://aws-crt-pipeline-test/aws-crt-nodejs.zip' || vars.SOURCE_S3_URI || 's3://aws-crt-nodejs-pipeline/source/latestTag' }}
+        run: aws s3 cp aws-crt-nodejs.zip "$SOURCE_S3_URI" --only-show-errors
+
+  fetch-package:
+    needs: [prepare, upload-source]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.upload-source.result == 'success' || needs.upload-source.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # AWS OIDC
+      contents: read
+    outputs:
+      version: ${{ needs.prepare.outputs.version }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PACK_S3_URI: ${{ inputs.dry_run && 's3://aws-crt-nodejs-release/release/latest/test' || vars.PACK_S3_URI || 's3://aws-crt-nodejs-release/release/latest' }}
+    steps:
+      # Only the platform list is needed from the repo.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: continuous-delivery
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CRT_CI_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      # The pipeline names its outputs with package.json's version, <release version>-<12-char sha>, so the
+      # name alone ties a package to this run's commit. A leftover or another commit's package never matches.
+      - name: Work out the pipeline build version
+        run: echo "BUILD_VERSION=$VERSION-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      # The source upload starts the CodePipelines, so the package shows up some time later. With
+      # `upload_source` unticked nothing is building, so the package must already be there: no wait.
+      - name: Wait for the package built from this commit
+        env:
+          WAIT_SECS: ${{ inputs.upload_source && 5400 || 0 }}
+        run: |
+          mkdir -p package
+          src="$PACK_S3_URI/aws-crt-$BUILD_VERSION.tgz"
+          deadline=$((SECONDS + WAIT_SECS))
+          until aws s3 cp "$src" package/build.tgz --only-show-errors 2>/dev/null; do
+            if [ $SECONDS -ge $deadline ]; then
+              echo "$src not found (waited ${WAIT_SECS}s). Check the CodeBuild pipeline."
+              exit 1
+            fi
+            echo "Package not there yet, retrying in 60s."
+            sleep 60
+          done
+          ls -l package
+
+      - name: Validate the package
+        run: |
+          cd package
+          mkdir x && tar -xzf build.tgz -C x
+          test "$(jq -r .version x/package/package.json)" = "$BUILD_VERSION" \
+            || { echo "package.json version is not $BUILD_VERSION"; exit 1; }
+          # Every platform listed in continuous-delivery/release-platforms.txt must be present.
+          ls x/package/dist/bin
+          while read -r p; do
+            test -f "x/package/dist/bin/$p/aws-crt-nodejs.node" || { echo "Missing binary for $p"; exit 1; }
+          done < <(grep -vE '^[[:space:]]*(#|$)' ../continuous-delivery/release-platforms.txt)
+
+      # The published package must carry the release version, not <version>-<sha>.
+      - name: Set the release version in the package
+        run: |
+          cd package
+          jq --arg v "$VERSION" '.version = $v' x/package/package.json > package.json.new
+          mv package.json.new x/package/package.json
+          tar -czf "aws-crt-$VERSION.tgz" --owner=0 --group=0 --numeric-owner -C x package
+          rm -rf x build.tgz
+          tar -xzOf "aws-crt-$VERSION.tgz" package/package.json | jq -r .version
+
+      # When there is no prebuilt binary, the installed package's scripts/build.js downloads
+      # aws-crt-<package.json version>-source.tgz and its .sha256 from the release bucket (through CloudFront).
+      # The pipeline wrote them under <version>-<sha>, so copy them to the release version names before publishing.
+      # The -binary and -all archives are copied too, to keep the old bucket layout.
+      - name: Copy the release files to the release version names
+        run: |
+          for suffix in source.tgz source.sha256 binary.tgz binary.sha256 all.tgz all.sha256; do
+            aws s3 cp "$PACK_S3_URI/aws-crt-$BUILD_VERSION-$suffix" "$PACK_S3_URI/aws-crt-$VERSION-$suffix" --only-show-errors
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: package/aws-crt-${{ needs.prepare.outputs.version }}.tgz
+          if-no-files-found: error
+
+  npm-publish:
+    needs: fetch-package
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # npm trusted publishing (OIDC)
+      contents: read
+    env:
+      VERSION: ${{ needs.fetch-package.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      # Node 24 ships npm 11.5.1+, which trusted publishing requires.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - name: Publish to npm
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish "aws-crt-$VERSION.tgz" --dry-run
+          else
+            npm publish "aws-crt-$VERSION.tgz"
+          fi
+
+  verify:
+    needs: [fetch-package, npm-publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.fetch-package.outputs.version }}
+    steps:
+      - name: Wait until npm serves the new version
+        run: |
+          delay=15; deadline=$((SECONDS + 900))
+          until npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; do
+            [ $((SECONDS + delay)) -gt $deadline ] && { echo "$VERSION not visible on npm after 15 minutes."; exit 1; }
+            sleep "$delay"; delay=$((delay * 2)); [ $delay -gt 120 ] && delay=120
+          done
+          echo "$VERSION is on npm."
+
+  # Runs only after npm serves the new version. Notes are generated from the merged PRs since the previous tag.
+  github-release:
+    needs: [prepare, fetch-package, verify]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PREVIOUS_TAG: ${{ needs.prepare.outputs.prev_tag }}
+      VERSION: ${{ needs.fetch-package.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      # Same release shape as awslabs/aws-crt-builder's auto-release action (cut-release.sh): the title is
+      # the bare version, and the notes are generated from the previous stable vMAJOR.MINOR.PATCH tag.
+      # The tag and the previous tag come from the prepare job, which already checked them.
+      # The tag does not exist yet: `gh release create --target` creates it on the commit this run started from.
+      - name: Create the tag and the GitHub release
+        run: |
+          echo "Release $TAG on $GITHUB_SHA, notes range: $PREVIOUS_TAG -> $TAG"
+          gh release create "$TAG" "aws-crt-$VERSION.tgz" \
+            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"

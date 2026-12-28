@@ -2,17 +2,14 @@
 set -e
 set -x
 
-# force a failure if there's no tag
-git describe --tags
-# now get the tag
-CURRENT_TAG=$(git describe --tags | cut -f2 -dv)
-# convert v0.2.12-2-g50254a9 to 0.2.12
-CURRENT_TAG_VERSION=$(git describe --tags | cut -f1 -d'-' | cut -f2 -dv)
-# if there's a hash on the tag, then this is not a release tagged commit
-if [ "$CURRENT_TAG" != "$CURRENT_TAG_VERSION" ]; then
-    echo "Current tag version is not a release tag, cut a new release if you want to publish."
+# The release workflow sets package.json's version to <release version>-<12-char commit sha> before it uploads
+# the source (see update-version.sh). The git tag does not exist yet: it is created after the npm publish.
+BUILD_VERSION=$(node -p "require('./package.json').version")
+if [[ ! "$BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$ ]]; then
+    echo "package.json version '$BUILD_VERSION' is not <MAJOR.MINOR.PATCH>-<sha>. Start the release from the GitHub release workflow."
     exit 1
 fi
+CURRENT_TAG_VERSION=${BUILD_VERSION%%-*}
 
 PUBLISHED_TAG_VERSION=`npm show aws-crt version`
 # split the version by "."
