@@ -1,7 +1,7 @@
 name: Release
 
-# Release version: by default the next patch (or minor) after the highest vMAJOR.MINOR.PATCH git tag, as in
-# awslabs/aws-crt-swift. The `tag` input overrides it. The tag does not need to exist yet: the source is
+# Release version: by default the next patch (or minor) after the highest vMAJOR.MINOR.PATCH git tag. 
+# The `tag` input overrides it. The tag does not need to exist yet: the source is
 # uploaded first with package.json's version set to <version>-<12-char sha> (continuous-delivery/update-version.sh),
 # the pipeline builds and names its outputs aws-crt-<version>-<sha>*, and this workflow sets the release version in the package before
 # publishing. The git tag and GitHub release are created at the end, on the commit this run started from.
@@ -26,8 +26,8 @@ name: Release
 # so no npm token is used. See https://docs.npmjs.com/trusted-publishers
 #
 # Trigger: manual run only. Run it from the branch you want to release (normally main).
-#   dry_run defaults to true: it uploads to and reads from the TEST pipeline paths below, then runs
-#   `npm publish --dry-run`, and creates no tag or release. A real release needs dry_run unticked.
+#   dry_run defaults to false, so a run is a real release. Tick it to upload to and read from the TEST
+#   pipeline paths below, run `npm publish --dry-run`, and create no tag or release.
 # Dry-run paths: source s3://aws-crt-pipeline-test/aws-crt-nodejs.zip, package s3://aws-crt-nodejs-release/release/latest/test
 #
 # AWS access: the CI role in the secret CRT_CI_ROLE_ARN (same as ci.yml). It needs s3:PutObject on the source
@@ -57,7 +57,7 @@ on:
         description: 'Dry run: use the test pipeline paths and run npm publish --dry-run'
         required: false
         type: boolean
-        default: true
+        default: false
       upload_source:
         description: 'Upload the source tarball first (starts the CodePipelines). Untick to reuse a package already in S3 that was built from this commit.'
         required: false
@@ -79,11 +79,14 @@ env:
   PACKAGE_NAME: aws-crt
 
 jobs:
-  # Works out the release tag and checks it. Runs on every run, including `upload_source` unticked.
+  # Works out the release tag and checks it. This is the only tag and version check: the pipeline's
+  # test-version-exists.sh only checks that the source came from this workflow. Runs on every run,
+  # including `upload_source` unticked.
   prepare:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      prev_tag: ${{ steps.tag.outputs.prev_tag }}
       version: ${{ steps.tag.outputs.version }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -124,6 +127,11 @@ jobs:
           if [ "$(printf '%s\n%s\n' "$PREV_TAG" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
             problems+=("$TAG is lower than the highest existing tag $PREV_TAG.")
           fi
+          # Same rule as the old pipeline's test-version-exists.sh: not lower than the latest version on npm.
+          NPM_LATEST=$(npm view "$PACKAGE_NAME" version --prefer-online 2>/dev/null || true)
+          if [ -n "$NPM_LATEST" ] && [ "$(printf '%s\n%s\n' "$NPM_LATEST" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            problems+=("$VERSION is lower than the latest version on npm, $NPM_LATEST.")
+          fi
 
           for m in "${problems[@]}"; do
             if [ "$DRY_RUN" = "true" ]; then echo "::warning::$m"; else echo "::error::$m"; fi
@@ -131,6 +139,7 @@ jobs:
           if [ "$DRY_RUN" != "true" ] && [ ${#problems[@]} -gt 0 ]; then exit 1; fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Release **$TAG** (previous: $PREV_TAG), commit \`$GITHUB_SHA\`, dry run: $DRY_RUN" >> "$GITHUB_STEP_SUMMARY"
 
@@ -305,33 +314,20 @@ jobs:
       contents: write # create the release
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
+      PREVIOUS_TAG: ${{ needs.prepare.outputs.prev_tag }}
       VERSION: ${{ needs.fetch-package.outputs.version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # all tags, to find the previous release
       - uses: actions/download-artifact@v4
         with:
           name: package
       # Same release shape as awslabs/aws-crt-builder's auto-release action (cut-release.sh): the title is
       # the bare version, and the notes are generated from the previous stable vMAJOR.MINOR.PATCH tag.
+      # The tag and the previous tag come from the prepare job, which already checked them.
       # The tag does not exist yet: `gh release create --target` creates it on the commit this run started from.
       - name: Create the tag and the GitHub release
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists, nothing to do."
-            exit 0
-          fi
-          # Nearest earlier tag of the form vMAJOR.MINOR.PATCH; beta/rc tags are skipped.
-          PREVIOUS_TAG=""
-          for t in $(git tag --sort=-creatordate --merged "$GITHUB_SHA"); do
-            if [ "$t" != "$TAG" ] && [[ "$t" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-              PREVIOUS_TAG="$t"; break
-            fi
-          done
-          [ -n "$PREVIOUS_TAG" ] || { echo "No previous vMAJOR.MINOR.PATCH tag found."; exit 1; }
           echo "Release $TAG on $GITHUB_SHA, notes range: $PREVIOUS_TAG -> $TAG"
           gh release create "$TAG" "aws-crt-$VERSION.tgz" \
             --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"
