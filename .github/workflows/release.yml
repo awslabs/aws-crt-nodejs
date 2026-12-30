@@ -4,7 +4,8 @@ name: Release
 # The `tag` input overrides it. The tag does not need to exist yet: the source is
 # uploaded first with package.json's version set to <version>-<12-char sha> (continuous-delivery/update-version.sh),
 # the pipeline builds and names its outputs aws-crt-<version>-<sha>*, and this workflow sets the release version in the package before
-# publishing. The git tag and GitHub release are created at the end, on the commit this run started from.
+# publishing. The git tag and GitHub release are created after the package is validated and before npm publication,
+# on the commit this run started from.
 #
 # CodeBuild still builds the per-platform binaries and combines them into aws-crt-<version>.tgz
 # (continuous-delivery/pack.yml) and leaves it in S3. Only the publish step moved here, because
@@ -15,7 +16,7 @@ name: Release
 #     -> CodePipelines starts when the object version changes (replaces the Jenkins poller job)
 #     -> fetch-package (wait for aws-crt-<version>-<sha>.tgz in S3, validate, set the version to <version>,
 #        copy the -source/-binary/-all files in S3 to the <version> names that scripts/build.js downloads)
-#     -> npm-publish -> verify -> github-release (creates the tag and the release)
+#     -> github-release (creates the tag and the release) -> npm-publish -> verify
 #
 # Which package the run accepts: only aws-crt-<version>-<sha of this run>.tgz, so a leftover package or another
 # commit's package is never published. Runs are serialized (concurrency below).
@@ -261,8 +262,36 @@ jobs:
           path: package/aws-crt-${{ needs.prepare.outputs.version }}.tgz
           if-no-files-found: error
 
+  # Runs after package validation and before npm publication. Notes are generated from the merged PRs since the previous tag.
+  github-release:
+    needs: [prepare, fetch-package]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PREVIOUS_TAG: ${{ needs.prepare.outputs.prev_tag }}
+      VERSION: ${{ needs.fetch-package.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+      # Same release shape as awslabs/aws-crt-builder's auto-release action (cut-release.sh): the title is
+      # the bare version, and the notes are generated from the previous stable vMAJOR.MINOR.PATCH tag.
+      # The tag and the previous tag come from the prepare job, which already checked them.
+      # The tag does not exist yet: `gh release create --target` creates it on the commit this run started from.
+      - name: Create the tag and the GitHub release
+        run: |
+          echo "Release $TAG on $GITHUB_SHA, notes range: $PREVIOUS_TAG -> $TAG"
+          gh release create "$TAG" "aws-crt-$VERSION.tgz" \
+            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"
+
   npm-publish:
-    needs: fetch-package
+    needs: [fetch-package, github-release]
+    if: ${{ !cancelled() && needs.fetch-package.result == 'success' && (needs.github-release.result == 'success' || (inputs.dry_run && needs.github-release.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     permissions:
       id-token: write # npm trusted publishing (OIDC)
@@ -304,30 +333,3 @@ jobs:
             sleep "$delay"; delay=$((delay * 2)); [ $delay -gt 120 ] && delay=120
           done
           echo "$VERSION is on npm."
-
-  # Runs only after npm serves the new version. Notes are generated from the merged PRs since the previous tag.
-  github-release:
-    needs: [prepare, fetch-package, verify]
-    if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write # create the release
-    env:
-      TAG: ${{ needs.prepare.outputs.tag }}
-      PREVIOUS_TAG: ${{ needs.prepare.outputs.prev_tag }}
-      VERSION: ${{ needs.fetch-package.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: package
-      # Same release shape as awslabs/aws-crt-builder's auto-release action (cut-release.sh): the title is
-      # the bare version, and the notes are generated from the previous stable vMAJOR.MINOR.PATCH tag.
-      # The tag and the previous tag come from the prepare job, which already checked them.
-      # The tag does not exist yet: `gh release create --target` creates it on the commit this run started from.
-      - name: Create the tag and the GitHub release
-        run: |
-          echo "Release $TAG on $GITHUB_SHA, notes range: $PREVIOUS_TAG -> $TAG"
-          gh release create "$TAG" "aws-crt-$VERSION.tgz" \
-            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes --notes-start-tag "$PREVIOUS_TAG"
